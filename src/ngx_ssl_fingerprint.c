@@ -29,21 +29,32 @@ enum {
 
 
 typedef struct {
-    ngx_str_t   fields[NGX_SSL_FP_FIELDS];
-    ngx_str_t   values[NGX_SSL_FP_VARIABLES];
+    ngx_str_t   values[NGX_SSL_FP_VARIABLES - NGX_SSL_FP_JA3];
+    uint16_t    field_lens[NGX_SSL_FP_FIELDS];
     uint16_t    legacy_version;
     uint16_t    version;
     u_char      transport;
     u_char      sni;
     u_char      alpn[2];
-    ngx_flag_t  greased;
+    unsigned    greased:1;
 } ngx_ssl_fingerprint_t;
 
 
-ngx_uint_t    ngx_ssl_fingerprint_enabled;
-ngx_cycle_t  *ngx_ssl_fingerprint_cycle;
+static EVP_MD_CTX *ngx_ssl_fingerprint_md_ctx;
 
 static u_char  ngx_ssl_fingerprint_hex[] = "0123456789abcdef";
+
+
+void
+ngx_ssl_fingerprint_exit_process(ngx_cycle_t *cycle)
+{
+    (void) cycle;
+
+    if (ngx_ssl_fingerprint_md_ctx != NULL) {
+        EVP_MD_CTX_free(ngx_ssl_fingerprint_md_ctx);
+        ngx_ssl_fingerprint_md_ctx = NULL;
+    }
+}
 
 
 static uint16_t
@@ -82,7 +93,7 @@ ngx_ssl_fingerprint_vector(const u_char **pos, const u_char *end,
 /* All pointers returned here refer to the message callback's input. */
 static ngx_int_t
 ngx_ssl_fingerprint_parse(const u_char *data, size_t len,
-    ngx_ssl_fingerprint_t *fp, ngx_str_t *extensions)
+    ngx_ssl_fingerprint_t *fp, ngx_str_t *fields, ngx_str_t *extensions)
 {
     u_char         first, final;
     size_t         i, width;
@@ -110,8 +121,8 @@ ngx_ssl_fingerprint_parse(const u_char *data, size_t len,
     if (ngx_ssl_fingerprint_vector(&p, end, 1, &value) != NGX_OK
         || value.len > 32
         || ngx_ssl_fingerprint_vector(&p, end, 2,
-                                      &fp->fields[NGX_SSL_FP_CIPHERS]) != NGX_OK
-        || (fp->fields[NGX_SSL_FP_CIPHERS].len & 1)
+                                      &fields[NGX_SSL_FP_CIPHERS]) != NGX_OK
+        || (fields[NGX_SSL_FP_CIPHERS].len & 1)
         || ngx_ssl_fingerprint_vector(&p, end, 1, &value) != NGX_OK)
     {
         return NGX_ERROR;
@@ -142,7 +153,7 @@ ngx_ssl_fingerprint_parse(const u_char *data, size_t len,
             return NGX_ERROR;
         }
 
-        fp->fields[NGX_SSL_FP_EXTENSIONS].len += 2;
+        fields[NGX_SSL_FP_EXTENSIONS].len += 2;
         q = value.data;
         last = q + value.len;
         bit = 0;
@@ -168,7 +179,7 @@ ngx_ssl_fingerprint_parse(const u_char *data, size_t len,
                 return NGX_ERROR;
             }
 
-            fp->fields[field] = list;
+            fields[field] = list;
             break;
 
         case 16:                        /* ALPN */
@@ -247,6 +258,28 @@ ngx_ssl_fingerprint_parse(const u_char *data, size_t len,
 }
 
 
+static u_char *
+ngx_ssl_fingerprint_field_data(ngx_ssl_fingerprint_t *fp, ngx_uint_t index)
+{
+    u_char      *p;
+    ngx_uint_t   i;
+
+    p = (u_char *) (fp + 1);
+    for (i = 0; i < index; i++) {
+        p += fp->field_lens[i];
+    }
+
+    return p;
+}
+
+
+static ngx_str_t *
+ngx_ssl_fingerprint_value(ngx_ssl_fingerprint_t *fp, ngx_uint_t index)
+{
+    return &fp->values[index - NGX_SSL_FP_JA3];
+}
+
+
 void
 ngx_ssl_fingerprint_message(int write_p, int version, int content_type,
     const void *buf, size_t len, ngx_ssl_conn_t *ssl, void *arg)
@@ -254,12 +287,13 @@ ngx_ssl_fingerprint_message(int write_p, int version, int content_type,
     u_char                 *p;
     size_t                  i, size, offset;
     ngx_str_t               extensions;
+    ngx_str_t               fields[NGX_SSL_FP_FIELDS];
     const u_char           *data;
     ngx_connection_t       *c;
     ngx_ssl_fingerprint_t   hello, *fp;
 
     data = buf;
-    if (!ngx_ssl_fingerprint_enabled || write_p
+    if (write_p
         || content_type != SSL3_RT_HANDSHAKE || len < 4
         || data[0] != SSL3_MT_CLIENT_HELLO)
     {
@@ -267,17 +301,30 @@ ngx_ssl_fingerprint_message(int write_p, int version, int content_type,
     }
 
     c = ngx_ssl_get_connection(ssl);
-    if (c == NULL || c->ssl == NULL || c->ssl->fp_collected) {
+    if (c == NULL || c->ssl == NULL || !c->ssl->fp_enable
+        || c->ssl->fp_collected)
+    {
         return;
     }
 
     /* HRR and callback retries must not replace the first ClientHello. */
 
     c->ssl->fp_collected = 1;
+
+#if (NGX_QUIC)
+    if (!(c->quic || c->type == SOCK_DGRAM))
+#endif
+    {
+        SSL_set_msg_callback(ssl, NULL);
+    }
+
     ngx_memzero(&hello, sizeof(hello));
+    ngx_memzero(fields, sizeof(fields));
     ngx_str_null(&extensions);
 
-    if (ngx_ssl_fingerprint_parse(data, len, &hello, &extensions) != NGX_OK) {
+    if (ngx_ssl_fingerprint_parse(data, len, &hello, fields, &extensions)
+        != NGX_OK)
+    {
         ngx_log_debug0(NGX_LOG_DEBUG_EVENT, c->log, 0,
                        "ssl fingerprint: invalid ClientHello");
         return;
@@ -296,7 +343,8 @@ ngx_ssl_fingerprint_message(int write_p, int version, int content_type,
     size = sizeof(ngx_ssl_fingerprint_t);
 
     for (i = 0; i < NGX_SSL_FP_FIELDS; i++) {
-        size += hello.fields[i].len;
+        hello.field_lens[i] = (uint16_t) fields[i].len;
+        size += fields[i].len;
     }
 
     fp = ngx_palloc(c->pool, size);
@@ -308,8 +356,6 @@ ngx_ssl_fingerprint_message(int write_p, int version, int content_type,
     p = (u_char *) (fp + 1);
 
     for (i = 0; i < NGX_SSL_FP_FIELDS; i++) {
-        fp->fields[i].data = p;
-
         if (i == NGX_SSL_FP_EXTENSIONS) {
             for (offset = 0; offset < extensions.len; /* void */) {
                 data = extensions.data + offset;
@@ -318,13 +364,13 @@ ngx_ssl_fingerprint_message(int write_p, int version, int content_type,
                 offset += 4 + ngx_ssl_fingerprint_uint16(data + 2);
             }
 
-        } else if (hello.fields[i].len) {
-            p = ngx_cpymem(p, hello.fields[i].data, hello.fields[i].len);
+        } else if (fields[i].len) {
+            p = ngx_cpymem(p, fields[i].data, fields[i].len);
         }
     }
 
-    data = fp->fields[NGX_SSL_FP_CIPHERS].data;
-    for (i = 0; i < fp->fields[NGX_SSL_FP_CIPHERS].len; i += 2) {
+    data = (u_char *) (fp + 1);
+    for (i = 0; i < fp->field_lens[NGX_SSL_FP_CIPHERS]; i += 2) {
         if (ngx_ssl_fingerprint_grease(ngx_ssl_fingerprint_uint16(data + i))) {
             fp->greased = 1;
             break;
@@ -399,15 +445,30 @@ ngx_ssl_fingerprint_ja3(ngx_connection_t *c, ngx_ssl_fingerprint_t *fp,
     size_t      i, j, size, width;
     uint16_t    value;
     ngx_int_t   rc;
-    ngx_str_t  *field;
+    ngx_str_t   field, *raw;
     ngx_md5_t   md5;
     ngx_uint_t  first;
     u_char      small[2048], digest[16], hex[32];
 
+    if (index == NGX_SSL_FP_JA3_HASH) {
+        raw = ngx_ssl_fingerprint_value(fp, NGX_SSL_FP_JA3);
+        if (raw->data != NULL) {
+            ngx_md5_init(&md5);
+            ngx_md5_update(&md5, raw->data, raw->len);
+            ngx_md5_final(digest, &md5);
+            ngx_hex_dump(hex, digest, sizeof(digest));
+
+            return ngx_ssl_fingerprint_store(
+                       c, ngx_ssl_fingerprint_value(fp, index),
+                       hex, sizeof(hex));
+        }
+    }
+
     size = 5 + 4;
     for (i = NGX_SSL_FP_CIPHERS; i <= NGX_SSL_FP_FORMATS; i++) {
-        field = &fp->fields[i];
-        size += i == NGX_SSL_FP_FORMATS ? field->len * 4 : field->len * 3;
+        field.data = ngx_ssl_fingerprint_field_data(fp, i);
+        field.len = fp->field_lens[i];
+        size += i == NGX_SSL_FP_FORMATS ? field.len * 4 : field.len * 3;
     }
 
     buf = small;
@@ -422,12 +483,13 @@ ngx_ssl_fingerprint_ja3(ngx_connection_t *c, ngx_ssl_fingerprint_t *fp,
     for (i = NGX_SSL_FP_CIPHERS; i <= NGX_SSL_FP_FORMATS; i++) {
         *p++ = ',';
         first = 1;
-        field = &fp->fields[i];
+        field.data = ngx_ssl_fingerprint_field_data(fp, i);
+        field.len = fp->field_lens[i];
         width = i == NGX_SSL_FP_FORMATS ? 1 : 2;
 
-        for (j = 0; j < field->len; j += width) {
-            value = width == 1 ? field->data[j]
-                    : ngx_ssl_fingerprint_uint16(field->data + j);
+        for (j = 0; j < field.len; j += width) {
+            value = width == 1 ? field.data[j]
+                    : ngx_ssl_fingerprint_uint16(field.data + j);
             if (width == 2 && ngx_ssl_fingerprint_grease(value)) {
                 continue;
             }
@@ -446,10 +508,12 @@ ngx_ssl_fingerprint_ja3(ngx_connection_t *c, ngx_ssl_fingerprint_t *fp,
         ngx_md5_update(&md5, buf, p - buf);
         ngx_md5_final(digest, &md5);
         ngx_hex_dump(hex, digest, sizeof(digest));
-        rc = ngx_ssl_fingerprint_store(c, &fp->values[index], hex, sizeof(hex));
+        rc = ngx_ssl_fingerprint_store(c, ngx_ssl_fingerprint_value(fp, index),
+                                       hex, sizeof(hex));
 
     } else {
-        rc = ngx_ssl_fingerprint_store(c, &fp->values[index], buf, p - buf);
+        rc = ngx_ssl_fingerprint_store(c, ngx_ssl_fingerprint_value(fp, index),
+                                       buf, p - buf);
     }
 
     if (buf != small) {
@@ -476,8 +540,8 @@ static u_char *
 ngx_ssl_fingerprint_csv(u_char *p, ngx_str_t *field, uint16_t *values,
     ngx_uint_t sort, ngx_uint_t omit_sni_alpn)
 {
-    size_t    i, n;
-    uint16_t  value;
+    size_t    i, j, n;
+    uint16_t  value, v;
 
     n = 0;
     for (i = 0; i < field->len; i += 2) {
@@ -490,7 +554,21 @@ ngx_ssl_fingerprint_csv(u_char *p, ngx_str_t *field, uint16_t *values,
     }
 
     if (sort && n > 1) {
-        ngx_qsort(values, n, sizeof(uint16_t), ngx_ssl_fingerprint_compare);
+        if (n <= 32) {
+            for (i = 1; i < n; i++) {
+                v = values[i];
+                j = i;
+                while (j != 0 && values[j - 1] > v) {
+                    values[j] = values[j - 1];
+                    j--;
+                }
+
+                values[j] = v;
+            }
+
+        } else {
+            ngx_qsort(values, n, sizeof(uint16_t), ngx_ssl_fingerprint_compare);
+        }
     }
 
     for (i = 0; i < n; i++) {
@@ -539,7 +617,7 @@ ngx_ssl_fingerprint_version(uint16_t version)
 
 
 static ngx_int_t
-ngx_ssl_fingerprint_digest(EVP_MD_CTX *ctx, u_char *out, u_char *data,
+ngx_ssl_fingerprint_digest(EVP_MD_CTX *ctx, u_char *out, const u_char *data,
     size_t len)
 {
     unsigned int  size;
@@ -564,26 +642,97 @@ ngx_ssl_fingerprint_digest(EVP_MD_CTX *ctx, u_char *out, u_char *data,
 
 
 static ngx_int_t
+ngx_ssl_fingerprint_ja4_hash(ngx_connection_t *c, ngx_ssl_fingerprint_t *fp,
+    ngx_uint_t index, const u_char *prefix, const u_char *ciphers,
+    size_t cipher_len, const u_char *exts, size_t ext_len)
+{
+    EVP_MD_CTX  *ctx;
+    u_char       hash[36];
+
+    ctx = ngx_ssl_fingerprint_md_ctx;
+    if (ctx == NULL) {
+        ctx = EVP_MD_CTX_new();
+        if (ctx == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_ssl_fingerprint_md_ctx = ctx;
+    }
+
+    ngx_memcpy(hash, prefix, 11);
+    hash[23] = '_';
+
+    if (ngx_ssl_fingerprint_digest(ctx, hash + 11, ciphers, cipher_len)
+        != NGX_OK
+        || ngx_ssl_fingerprint_digest(ctx, hash + 24, exts, ext_len)
+           != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    return ngx_ssl_fingerprint_store(c, ngx_ssl_fingerprint_value(fp, index),
+                                     hash, sizeof(hash));
+}
+
+
+static ngx_int_t
 ngx_ssl_fingerprint_ja4(ngx_connection_t *c, ngx_ssl_fingerprint_t *fp,
     ngx_uint_t index)
 {
     u_char      *buf, *p, *ciphers, *exts;
     size_t       nciphers, nexts, nsigalgs, total_exts, size, count;
     size_t       cipher_len, ext_len;
-    uint16_t    *values;
+    uint16_t     value, *values;
     ngx_int_t    rc;
+    ngx_str_t    field, *raw;
     ngx_uint_t   original;
-    EVP_MD_CTX  *ctx;
-    u_char       small[2048], hash[36];
+    u_char       small[2048];
     uint16_t     small_values[128];
 
+    if (index == NGX_SSL_FP_JA4 || index == NGX_SSL_FP_JA4_O) {
+        raw = ngx_ssl_fingerprint_value(fp, index == NGX_SSL_FP_JA4
+                                            ? NGX_SSL_FP_JA4_R
+                                            : NGX_SSL_FP_JA4_RO);
+        if (raw->data != NULL && raw->len >= 12) {
+            ciphers = raw->data + 11;
+            exts = ciphers;
+            while (exts < raw->data + raw->len && *exts != '_') {
+                exts++;
+            }
+
+            if (exts < raw->data + raw->len) {
+                return ngx_ssl_fingerprint_ja4_hash(c, fp, index, raw->data,
+                                                    ciphers, exts - ciphers,
+                                                    exts + 1,
+                                                    raw->data + raw->len
+                                                    - (exts + 1));
+            }
+        }
+    }
+
     original = index == NGX_SSL_FP_JA4_RO || index == NGX_SSL_FP_JA4_O;
-    nciphers = ngx_ssl_fingerprint_count(&fp->fields[NGX_SSL_FP_CIPHERS], 0);
-    nexts = ngx_ssl_fingerprint_count(&fp->fields[NGX_SSL_FP_EXTENSIONS],
-                                      !original);
-    total_exts = ngx_ssl_fingerprint_count(&fp->fields[NGX_SSL_FP_EXTENSIONS],
-                                           0);
-    nsigalgs = ngx_ssl_fingerprint_count(&fp->fields[NGX_SSL_FP_SIGALGS], 0);
+    field.data = ngx_ssl_fingerprint_field_data(fp, NGX_SSL_FP_CIPHERS);
+    field.len = fp->field_lens[NGX_SSL_FP_CIPHERS];
+    nciphers = ngx_ssl_fingerprint_count(&field, 0);
+
+    field.data = ngx_ssl_fingerprint_field_data(fp, NGX_SSL_FP_EXTENSIONS);
+    field.len = fp->field_lens[NGX_SSL_FP_EXTENSIONS];
+    nexts = 0;
+    total_exts = 0;
+
+    for (count = 0; count < field.len; count += 2) {
+        value = ngx_ssl_fingerprint_uint16(field.data + count);
+        if (!ngx_ssl_fingerprint_grease(value)) {
+            total_exts++;
+            if (!(!original && (value == 0 || value == 16))) {
+                nexts++;
+            }
+        }
+    }
+
+    field.data = ngx_ssl_fingerprint_field_data(fp, NGX_SSL_FP_SIGALGS);
+    field.len = fp->field_lens[NGX_SSL_FP_SIGALGS];
+    nsigalgs = ngx_ssl_fingerprint_count(&field, 0);
 
     size = 12 + (nciphers ? 5 * nciphers - 1 : 0)
               + (nexts ? 5 * nexts - 1 : 0)
@@ -592,7 +741,6 @@ ngx_ssl_fingerprint_ja4(ngx_connection_t *c, ngx_ssl_fingerprint_t *fp,
     buf = small;
     values = small_values;
     rc = NGX_ERROR;
-    ctx = NULL;
 
     if (size > sizeof(small)) {
         buf = ngx_alloc(size, c->log);
@@ -620,47 +768,35 @@ ngx_ssl_fingerprint_ja4(ngx_connection_t *c, ngx_ssl_fingerprint_t *fp,
     *p++ = fp->alpn[1];
     *p++ = '_';
     ciphers = p;
-    p = ngx_ssl_fingerprint_csv(p, &fp->fields[NGX_SSL_FP_CIPHERS], values,
-                                !original, 0);
+    field.data = ngx_ssl_fingerprint_field_data(fp, NGX_SSL_FP_CIPHERS);
+    field.len = fp->field_lens[NGX_SSL_FP_CIPHERS];
+    p = ngx_ssl_fingerprint_csv(p, &field, values, !original, 0);
     cipher_len = p - ciphers;
     *p++ = '_';
     exts = p;
-    p = ngx_ssl_fingerprint_csv(p, &fp->fields[NGX_SSL_FP_EXTENSIONS], values,
-                                !original, !original);
+    field.data = ngx_ssl_fingerprint_field_data(fp, NGX_SSL_FP_EXTENSIONS);
+    field.len = fp->field_lens[NGX_SSL_FP_EXTENSIONS];
+    p = ngx_ssl_fingerprint_csv(p, &field, values, !original, !original);
 
     if (nsigalgs) {
         *p++ = '_';
-        p = ngx_ssl_fingerprint_csv(p, &fp->fields[NGX_SSL_FP_SIGALGS], values,
-                                    0, 0);
+        field.data = ngx_ssl_fingerprint_field_data(fp, NGX_SSL_FP_SIGALGS);
+        field.len = fp->field_lens[NGX_SSL_FP_SIGALGS];
+        p = ngx_ssl_fingerprint_csv(p, &field, values, 0, 0);
     }
 
     ext_len = p - exts;
 
     if (index == NGX_SSL_FP_JA4_R || index == NGX_SSL_FP_JA4_RO) {
-        rc = ngx_ssl_fingerprint_store(c, &fp->values[index], buf, p - buf);
+        rc = ngx_ssl_fingerprint_store(c, ngx_ssl_fingerprint_value(fp, index),
+                                       buf, p - buf);
         goto done;
     }
 
-    ctx = EVP_MD_CTX_new();
-    if (ctx == NULL) {
-        goto done;
-    }
-
-    ngx_memcpy(hash, buf, 11);
-    hash[23] = '_';
-
-    if (ngx_ssl_fingerprint_digest(ctx, hash + 11, ciphers, cipher_len)
-        != NGX_OK
-        || ngx_ssl_fingerprint_digest(ctx, hash + 24, exts, ext_len) != NGX_OK)
-    {
-        goto done;
-    }
-
-    rc = ngx_ssl_fingerprint_store(c, &fp->values[index], hash, sizeof(hash));
+    rc = ngx_ssl_fingerprint_ja4_hash(c, fp, index, buf, ciphers, cipher_len,
+                                      exts, ext_len);
 
 done:
-
-    EVP_MD_CTX_free(ctx);
 
     if (values != small_values && values != NULL) {
         ngx_free(values);
@@ -679,10 +815,11 @@ ngx_ssl_fingerprint_variable(ngx_connection_t *c, ngx_uint_t index,
     ngx_str_t *value)
 {
     ngx_int_t               rc;
+    ngx_str_t              *cached;
     ngx_ssl_fingerprint_t  *fp;
 
     ngx_str_null(value);
-    if (!ngx_ssl_fingerprint_enabled || index >= NGX_SSL_FP_VARIABLES
+    if (index >= NGX_SSL_FP_VARIABLES
         || c == NULL || c->ssl == NULL || c->ssl->connection == NULL)
     {
         return NGX_DECLINED;
@@ -703,7 +840,8 @@ ngx_ssl_fingerprint_variable(ngx_connection_t *c, ngx_uint_t index,
         return NGX_OK;
     }
 
-    if (fp->values[index].data == NULL) {
+    cached = ngx_ssl_fingerprint_value(fp, index);
+    if (cached->data == NULL) {
         if (index == NGX_SSL_FP_JA3 || index == NGX_SSL_FP_JA3_HASH) {
             rc = ngx_ssl_fingerprint_ja3(c, fp, index);
 
@@ -716,7 +854,7 @@ ngx_ssl_fingerprint_variable(ngx_connection_t *c, ngx_uint_t index,
         }
     }
 
-    *value = fp->values[index];
+    *value = *cached;
 
     return NGX_OK;
 }

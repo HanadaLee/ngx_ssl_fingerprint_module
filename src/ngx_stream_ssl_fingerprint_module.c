@@ -7,6 +7,7 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_stream.h>
+#include <ngx_stream_ssl_module.h>
 #include <ngx_ssl_fingerprint.h>
 
 
@@ -16,9 +17,8 @@ typedef struct {
 
 
 static ngx_int_t ngx_stream_ssl_fingerprint_add_variables(ngx_conf_t *cf);
+static ngx_int_t ngx_stream_ssl_fingerprint_postconfiguration(ngx_conf_t *cf);
 static void *ngx_stream_ssl_fingerprint_create_main_conf(ngx_conf_t *cf);
-static char *ngx_stream_ssl_fingerprint_init_main_conf(ngx_conf_t *cf,
-    void *conf);
 static ngx_int_t ngx_stream_ssl_fingerprint_variable(ngx_stream_session_t *s,
     ngx_stream_variable_value_t *v, uintptr_t data);
 
@@ -37,29 +37,29 @@ static ngx_command_t  ngx_stream_ssl_fingerprint_commands[] = {
 
 
 static ngx_stream_module_t  ngx_stream_ssl_fingerprint_module_ctx = {
-    ngx_stream_ssl_fingerprint_add_variables,       /* preconfiguration */
-    NULL,                                           /* postconfiguration */
+    ngx_stream_ssl_fingerprint_add_variables,      /* preconfiguration */
+    ngx_stream_ssl_fingerprint_postconfiguration,  /* postconfiguration */
 
-    ngx_stream_ssl_fingerprint_create_main_conf,    /* create main conf */
-    ngx_stream_ssl_fingerprint_init_main_conf,      /* init main conf */
+    ngx_stream_ssl_fingerprint_create_main_conf,   /* create main conf */
+    NULL,                                          /* init main conf */
 
-    NULL,                                           /* create srv conf */
-    NULL                                            /* merge srv conf */
+    NULL,                                          /* create srv conf */
+    NULL                                           /* merge srv conf */
 };
 
 
 ngx_module_t  ngx_stream_ssl_fingerprint_module = {
     NGX_MODULE_V1,
-    &ngx_stream_ssl_fingerprint_module_ctx,         /* module context */
-    ngx_stream_ssl_fingerprint_commands,            /* module directives */
-    NGX_STREAM_MODULE,                              /* module type */
-    NULL,                                           /* init master */
-    NULL,                                           /* init module */
-    NULL,                                           /* init process */
-    NULL,                                           /* init thread */
-    NULL,                                           /* exit thread */
-    NULL,                                           /* exit process */
-    NULL,                                           /* exit master */
+    &ngx_stream_ssl_fingerprint_module_ctx,        /* module context */
+    ngx_stream_ssl_fingerprint_commands,           /* module directives */
+    NGX_STREAM_MODULE,                             /* module type */
+    NULL,                                          /* init master */
+    NULL,                                          /* init module */
+    NULL,                                          /* init process */
+    NULL,                                          /* init thread */
+    NULL,                                          /* exit thread */
+    ngx_ssl_fingerprint_exit_process,              /* exit process */
+    NULL,                                          /* exit master */
     NGX_MODULE_V1_PADDING
 };
 
@@ -139,23 +139,34 @@ ngx_stream_ssl_fingerprint_create_main_conf(ngx_conf_t *cf)
 }
 
 
-static char *
-ngx_stream_ssl_fingerprint_init_main_conf(ngx_conf_t *cf, void *conf)
+static ngx_int_t
+ngx_stream_ssl_fingerprint_postconfiguration(ngx_conf_t *cf)
 {
-    ngx_stream_ssl_fingerprint_main_conf_t  *smcf = conf;
+    ngx_uint_t                               s;
+    ngx_stream_ssl_srv_conf_t               *sscf;
+    ngx_stream_core_srv_conf_t             **cscfp;
+    ngx_stream_core_main_conf_t             *cmcf;
+    ngx_stream_ssl_fingerprint_main_conf_t  *smcf;
+
+    smcf = ngx_stream_conf_get_module_main_conf(
+               cf, ngx_stream_ssl_fingerprint_module);
+    if (smcf == NULL || smcf->enabled != 1) {
+        return NGX_OK;
+    }
 
     ngx_ssl_fingerprint_handler = ngx_ssl_fingerprint_message;
 
-    if (ngx_ssl_fingerprint_cycle != cf->cycle) {
-        ngx_ssl_fingerprint_cycle = cf->cycle;
-        ngx_ssl_fingerprint_enabled = 0;
+    cmcf = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_core_module);
+    cscfp = cmcf->servers.elts;
+
+    for (s = 0; s < cmcf->servers.nelts; s++) {
+        sscf = cscfp[s]->ctx->srv_conf[ngx_stream_ssl_module.ctx_index];
+        if (sscf != NULL) {
+            sscf->ssl.fp_enable = 1;
+        }
     }
 
-    if (smcf->enabled != NGX_CONF_UNSET) {
-        ngx_ssl_fingerprint_enabled = smcf->enabled;
-    }
-
-    return NGX_CONF_OK;
+    return NGX_OK;
 }
 
 

@@ -117,9 +117,14 @@ for value in (b"h2", b"http/1.1", b"h3", b"x", b"H2", b"\0", b"\xab",
 for version in (2, 0x300,0x301,0x302,0x303,0x304,0x9999):
     add(f"version {version}", legacy=version)
 for mode in ("http3","noise","replay","disabled","capture_oom","output_oom",
-             "digest1","digest2","digest3","digest4"):
+             "digest1","digest2","digest3","digest4",
+             "reuse","reuse_digest1","reuse_digest2","reuse_digest3",
+             "reuse_digest4"):
     add(mode,mode=mode,groups=(29,23),formats=(0,),
         sigalgs=(0x804,0x403),versions=(0x303,0x304),alpn=(b"h2",),sni=True)
+add("reuse empty ciphers", mode="reuse", ciphers=())
+add("reuse no extensions", mode="reuse", omit_extensions=True)
+add("reuse only SNI and ALPN", mode="reuse", sni=True, alpn=(b"h2",))
 for n in (99,100,128,129,500,32767):
     add(f"cipher count {n}", ciphers=tuple(range(n)))
 add("extension count 200", extra=tuple((30000+n,b"") for n in range(200)))
@@ -178,7 +183,7 @@ for (name,mode,packet,expected),line in zip(cases,lines):
         checks+=1
     assert result["lazy"] and result["stable"] and result["heap_live"]==0, (name,result)
     checks+=3
-    if mode.startswith("digest") or mode in ("output_oom","heap_oom"):
+    if mode.startswith("digest") or mode.startswith("reuse_digest") or mode in ("output_oom","heap_oom"):
         assert result["first"]==-1 and result["clean"], (name,result)
         checks+=1
     if name=="large padding is not retained":

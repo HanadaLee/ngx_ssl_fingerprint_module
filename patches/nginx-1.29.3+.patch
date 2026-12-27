@@ -1,11 +1,11 @@
 diff --git a/src/event/ngx_event_openssl.c b/src/event/ngx_event_openssl.c
-index e237afa..c65804c 100644
+index 73e534c..10b7c65 100644
 --- a/src/event/ngx_event_openssl.c
 +++ b/src/event/ngx_event_openssl.c
-@@ -96,6 +96,13 @@ static char *ngx_openssl_engine(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+@@ -114,6 +114,13 @@ static char *ngx_openssl_engine(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
  static void ngx_openssl_exit(ngx_cycle_t *cycle);
-
-
+ 
+ 
 +#if (NGX_SSL_FINGERPRINT && NGX_EXT && NGX_SSL_CERT_COMPRESSION)
 +static void ngx_ssl_fingerprint_callback(int write_p, int version,
 +    int content_type, const void *buf, size_t len, ngx_ssl_conn_t *ssl,
@@ -14,12 +14,12 @@ index e237afa..c65804c 100644
 +
 +
  static ngx_command_t  ngx_openssl_commands[] = {
-
+ 
      { ngx_string("ssl_engine"),
-@@ -132,6 +139,11 @@ ngx_module_t  ngx_openssl_module = {
+@@ -150,6 +157,11 @@ ngx_module_t  ngx_openssl_module = {
  };
-
-
+ 
+ 
 +#if (NGX_SSL_FINGERPRINT)
 +ngx_ssl_fingerprint_pt  ngx_ssl_fingerprint_handler;
 +#endif
@@ -28,14 +28,28 @@ index e237afa..c65804c 100644
  int  ngx_ssl_connection_index;
  int  ngx_ssl_server_conf_index;
  int  ngx_ssl_session_cache_index;
-@@ -2154,10 +2166,35 @@ ngx_ssl_create_connection(ngx_ssl_t *ssl, ngx_connection_t *c, ngx_uint_t flags)
-
+@@ -2280,10 +2292,56 @@ ngx_ssl_create_connection(ngx_ssl_t *ssl, ngx_connection_t *c, ngx_uint_t flags)
+ 
      c->ssl = sc;
-
+ 
 +#if (NGX_SSL_FINGERPRINT)
-+    if (!(flags & NGX_SSL_CLIENT) && ngx_ssl_fingerprint_handler) {
++    if (!(flags & NGX_SSL_CLIENT) && ssl->fp_enable
++        && ngx_ssl_fingerprint_handler != NULL)
++    {
++        sc->fp_enable = 1;
 +#if (NGX_EXT && NGX_SSL_CERT_COMPRESSION)
-+        SSL_set_msg_callback(sc->connection, ngx_ssl_fingerprint_callback);
++        {
++        ngx_openssl_conf_t  *oscf;
++
++        oscf = (ngx_openssl_conf_t *) ngx_get_conf(ngx_cycle->conf_ctx,
++                                                   ngx_openssl_module);
++        if (oscf != NULL && oscf->cert_compression) {
++            SSL_set_msg_callback(sc->connection, ngx_ssl_fingerprint_callback);
++
++        } else {
++            SSL_set_msg_callback(sc->connection, ngx_ssl_fingerprint_handler);
++        }
++        }
 +#else
 +        SSL_set_msg_callback(sc->connection, ngx_ssl_fingerprint_handler);
 +#endif
@@ -44,18 +58,25 @@ index e237afa..c65804c 100644
 +
      return NGX_OK;
  }
-
-
+ 
+ 
 +#if (NGX_SSL_FINGERPRINT && NGX_EXT && NGX_SSL_CERT_COMPRESSION)
 +
 +static void
 +ngx_ssl_fingerprint_callback(int write_p, int version, int content_type,
 +    const void *buf, size_t len, ngx_ssl_conn_t *ssl, void *arg)
 +{
++    ngx_connection_t  *c;
++
 +    ngx_ssl_fingerprint_handler(write_p, version, content_type, buf, len,
 +                                ssl, arg);
 +    ngx_ssl_cert_compression_message(write_p, version, content_type, buf, len,
 +                                     ssl, arg);
++
++    c = ngx_ssl_get_connection(ssl);
++    if (c != NULL && c->ssl != NULL && c->ssl->fp_collected) {
++        SSL_set_msg_callback(ssl, ngx_ssl_cert_compression_message);
++    }
 +}
 +
 +#endif
@@ -65,25 +86,46 @@ index e237afa..c65804c 100644
  ngx_ssl_get_session(ngx_connection_t *c)
  {
 diff --git a/src/event/ngx_event_openssl.h b/src/event/ngx_event_openssl.h
-index 29a4530..32c866b 100644
+index 94930cd..87170db 100644
 --- a/src/event/ngx_event_openssl.h
 +++ b/src/event/ngx_event_openssl.h
-@@ -120,6 +120,11 @@ struct ngx_ssl_connection_s {
+@@ -121,6 +121,10 @@ struct ngx_ssl_s {
+     ngx_log_t                  *log;
+     size_t                      buffer_size;
+ 
++#if (NGX_SSL_FINGERPRINT)
++    unsigned                    fp_enable:1;
++#endif
++
+     ngx_array_t                 certs;
+ 
+     ngx_rbtree_t                staple_rbtree;
+@@ -147,6 +151,10 @@ struct ngx_ssl_connection_s {
      ngx_buf_t                  *buf;
      size_t                      buffer_size;
-
+ 
 +#if (NGX_SSL_FINGERPRINT)
 +    void                       *fp_ctx;
-+    unsigned                    fp_collected:1;
 +#endif
 +
      ngx_connection_handler_pt   handler;
-
+ 
      ngx_ssl_session_t          *session;
-@@ -399,6 +404,14 @@ void ngx_cdecl ngx_ssl_error(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+@@ -182,6 +190,10 @@ struct ngx_ssl_connection_s {
+     unsigned                    try_early_data:1;
+     unsigned                    in_early:1;
+     unsigned                    in_ocsp:1;
++#if (NGX_SSL_FINGERPRINT)
++    unsigned                    fp_enable:1;
++    unsigned                    fp_collected:1;
++#endif
+     unsigned                    early_preread:1;
+     unsigned                    write_blocked:1;
+     unsigned                    sni_accepted:1;
+@@ -479,6 +491,14 @@ void ngx_cdecl ngx_ssl_error(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
      char *fmt, ...);
  void ngx_ssl_cleanup_ctx(void *data);
-
+ 
 +#if (NGX_SSL_FINGERPRINT)
 +typedef void (*ngx_ssl_fingerprint_pt)(int write_p, int version,
 +    int content_type, const void *buf, size_t len, ngx_ssl_conn_t *ssl,
@@ -92,23 +134,27 @@ index 29a4530..32c866b 100644
 +extern ngx_ssl_fingerprint_pt  ngx_ssl_fingerprint_handler;
 +#endif
 +
-
+ 
  extern int  ngx_ssl_connection_index;
  extern int  ngx_ssl_server_conf_index;
 diff --git a/src/event/quic/ngx_event_quic_openssl_compat.c b/src/event/quic/ngx_event_quic_openssl_compat.c
-index dcdaa90..588dd15 100644
+index c12f1a8..e5a6a09 100644
 --- a/src/event/quic/ngx_event_quic_openssl_compat.c
 +++ b/src/event/quic/ngx_event_quic_openssl_compat.c
-@@ -424,6 +424,12 @@ ngx_quic_compat_message_callback(int write_p, int version, int content_type,
+@@ -447,6 +447,16 @@ ngx_quic_compat_message_callback(int write_p, int version, int content_type,
      enum ssl_encryption_level_t   level;
-
+ 
      if (!write_p) {
 +#if (NGX_SSL_FINGERPRINT)
-+        if (ngx_ssl_fingerprint_handler) {
++        c = ngx_ssl_get_connection(ssl);
++        if (c != NULL && c->ssl != NULL && c->ssl->fp_enable
++            && !c->ssl->fp_collected
++            && ngx_ssl_fingerprint_handler != NULL)
++        {
 +            ngx_ssl_fingerprint_handler(write_p, version, content_type, buf,
 +                                        len, ssl, arg);
 +        }
 +#endif
          return;
      }
-
+ 

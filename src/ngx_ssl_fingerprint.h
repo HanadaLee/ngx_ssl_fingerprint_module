@@ -24,8 +24,7 @@ enum {
 };
 
 
-extern ngx_uint_t    ngx_ssl_fingerprint_enabled;
-extern ngx_cycle_t  *ngx_ssl_fingerprint_cycle;
+void ngx_ssl_fingerprint_exit_process(ngx_cycle_t *cycle);
 
 void ngx_ssl_fingerprint_message(int write_p, int version, int content_type,
     const void *buf, size_t len, ngx_ssl_conn_t *ssl, void *arg);

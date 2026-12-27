@@ -33,6 +33,7 @@ typedef struct {
 typedef struct {
     SSL       *connection;
     void      *fp_ctx;
+    unsigned   fp_enable:1;
     unsigned   fp_collected:1;
 } ngx_ssl_connection_t;
 

@@ -117,7 +117,7 @@ main(void)
             owner.type = SOCK_DGRAM;
         }
 
-        ngx_ssl_fingerprint_enabled = strcmp(line, "disabled") != 0;
+        state.fp_enable = strcmp(line, "disabled") != 0;
 
         if (strcmp(line, "capture_oom") == 0) {
             ngx_test_pool_fail = 0;
@@ -143,10 +143,22 @@ main(void)
 
         if (fp != NULL
             && (strncmp(line, "digest", 6) == 0
+                || strncmp(line, "reuse_digest", 12) == 0
                 || strcmp(line, "output_oom") == 0
                 || strcmp(line, "heap_oom") == 0))
         {
-            if (strncmp(line, "digest", 6) == 0) {
+            if (strncmp(line, "reuse_digest", 12) == 0) {
+                if (ngx_ssl_fingerprint_variable(c, NGX_SSL_FP_JA4_R, &value)
+                    != NGX_OK)
+                {
+                    return 9;
+                }
+
+                ngx_ssl_fingerprint_exit_process(NULL);
+                ngx_test_digest_failure = atoi(line + 12);
+
+            } else if (strncmp(line, "digest", 6) == 0) {
+                ngx_ssl_fingerprint_exit_process(NULL);
                 ngx_test_digest_failure = atoi(line + 6);
             }
 
@@ -159,8 +171,8 @@ main(void)
             }
 
             first = ngx_ssl_fingerprint_variable(c, NGX_SSL_FP_JA4, &value);
-            clean = fp->values[NGX_SSL_FP_JA4].data == NULL
-                    && fp->values[NGX_SSL_FP_JA4].len == 0;
+            clean = ngx_ssl_fingerprint_value(fp, NGX_SSL_FP_JA4)->data == NULL
+                    && ngx_ssl_fingerprint_value(fp, NGX_SSL_FP_JA4)->len == 0;
             ngx_test_digest_failure = 0;
             ngx_test_pool_fail = -1;
             ngx_test_heap_fail = -1;
@@ -177,13 +189,17 @@ main(void)
 
         lazy = 1;
 
-        if (fp != NULL) {
+        if (fp != NULL && strcmp(line, "reuse") != 0
+            && strncmp(line, "reuse_digest", 12) != 0)
+        {
             ngx_ssl_fingerprint_variable(c, NGX_SSL_FP_JA3_HASH, &value);
             ngx_ssl_fingerprint_variable(c, NGX_SSL_FP_JA4, &value);
             ngx_ssl_fingerprint_variable(c, NGX_SSL_FP_JA4_O, &value);
-            lazy = fp->values[NGX_SSL_FP_JA3].data == NULL
-                   && fp->values[NGX_SSL_FP_JA4_R].data == NULL
-                   && fp->values[NGX_SSL_FP_JA4_RO].data == NULL;
+            lazy = ngx_ssl_fingerprint_value(fp, NGX_SSL_FP_JA3)->data == NULL
+                   && ngx_ssl_fingerprint_value(fp, NGX_SSL_FP_JA4_R)->data
+                      == NULL
+                   && ngx_ssl_fingerprint_value(fp, NGX_SSL_FP_JA4_RO)->data
+                      == NULL;
         }
 
         printf("{\"snapshot\":%zu,\"first\":%d,\"clean\":%d,\"lazy\":%d,"
@@ -212,7 +228,8 @@ main(void)
                     stable = 0;
 
                 } else if (i != NGX_SSL_FP_GREASED
-                           && again.data != fp->values[i].data)
+                           && again.data
+                              != ngx_ssl_fingerprint_value(fp, i)->data)
                 {
                     stable = 0;
                 }
@@ -226,6 +243,7 @@ main(void)
         free(bytes);
     }
 
+    ngx_ssl_fingerprint_exit_process(NULL);
     free(line);
     SSL_CTX_free(context);
 

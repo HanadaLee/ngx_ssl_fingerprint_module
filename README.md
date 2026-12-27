@@ -84,7 +84,7 @@ Dynamic modules and a dynamic Stream subsystem are not supported.
 | Default: | `ssl_fingerprint off;` |
 | Context: | `http`, `stream` |
 
-Enables or disables TLS ClientHello fingerprint collection. HTTP and Stream share this setting.
+Enables or disables TLS ClientHello fingerprint collection. HTTP and Stream settings are independent. Collection is enabled only in the subsystem where `ssl_fingerprint on` is configured.
 
 ## Embedded Variables
 

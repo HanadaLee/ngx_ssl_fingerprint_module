@@ -1,57 +1,104 @@
-
-#
-# SSL_FINGERPRINT module conf
-#
-
-ngx_http_addon_name=ngx_http_ssl_fingerprint_module
-ngx_stream_addon_name=ngx_stream_ssl_fingerprint_module
+ngx_addon_name=ngx_ssl_fingerprint_module
+ngx_ssl_fingerprint_http_module=ngx_http_ssl_fingerprint_module
+ngx_ssl_fingerprint_stream_module=ngx_stream_ssl_fingerprint_module
 
 if [ "$ngx_module_link" = DYNAMIC ]; then
-    echo "$0: error: ngx_ssl_fingerprint_module must be built with --add-module"
+    echo "$0: error: $ngx_addon_name must be built with --add-module"
     exit 1
 fi
 
 if [ "$STREAM" = DYNAMIC ] && [ "$STREAM_SSL" = YES ]; then
-    echo "$0: error: ngx_ssl_fingerprint_module requires a static Stream subsystem (--with-stream)"
+    echo "$0: error: $ngx_addon_name requires a static Stream subsystem (--with-stream)"
     exit 1
 fi
 
-SSL_FINGERPRINT_DEPS="$ngx_addon_dir/src/ngx_ssl_fingerprint.h"
-COMMON_SSL_FINGERPRINT_SRCS="$ngx_addon_dir/src/ngx_ssl_fingerprint.c"
-HTTP_SSL_FINGERPRINT_SRCS="$ngx_addon_dir/src/ngx_http_ssl_fingerprint_module.c"
-STREAM_SSL_FINGERPRINT_SRCS="$ngx_addon_dir/src/ngx_stream_ssl_fingerprint_module.c"
+ngx_ssl_fingerprint_deps="$ngx_addon_dir/src/ngx_ssl_fingerprint.h"
+ngx_ssl_fingerprint_common_srcs="$ngx_addon_dir/src/ngx_ssl_fingerprint.c"
+ngx_ssl_fingerprint_http_srcs="$ngx_addon_dir/src/ngx_http_ssl_fingerprint_module.c"
+ngx_ssl_fingerprint_stream_srcs="$ngx_addon_dir/src/ngx_stream_ssl_fingerprint_module.c"
 
-have=NGX_SSL_FINGERPRINT . auto/have
+if [ "$HTTP" = YES ] && [ "$HTTP_SSL" = YES ]; then
+    ngx_ssl_fingerprint_http_enabled=YES
+else
+    ngx_ssl_fingerprint_http_enabled=NO
+fi
+
+if [ "$STREAM" = YES ] && [ "$STREAM_SSL" = YES ]; then
+    ngx_ssl_fingerprint_stream_enabled=YES
+else
+    ngx_ssl_fingerprint_stream_enabled=NO
+fi
+
+if [ "$ngx_ssl_fingerprint_http_enabled" = YES ] \
+    || [ "$ngx_ssl_fingerprint_stream_enabled" = YES ]
+then
+    if ! grep -q "ngx_ssl_fingerprint_handler" src/event/ngx_event_openssl.h
+    then
+        echo "$0: error: $ngx_addon_name requires the nginx OpenSSL header patch"
+        exit 1
+    fi
+fi
+
+if [ "$ngx_ssl_fingerprint_http_enabled" = YES ]; then
+    have=NGX_HTTP_SSL_FINGERPRINT . auto/have
+fi
+
+if [ "$ngx_ssl_fingerprint_stream_enabled" = YES ]; then
+    have=NGX_STREAM_SSL_FINGERPRINT . auto/have
+fi
+
+if [ "$ngx_ssl_fingerprint_http_enabled" = YES ] \
+    || [ "$ngx_ssl_fingerprint_stream_enabled" = YES ]
+then
+    have=NGX_SSL_FINGERPRINT . auto/have
+fi
 
 if [ -n "$ngx_module_link" ]; then
-  ngx_module_incs="$ngx_addon_dir/src"
+    ngx_module_incs="$ngx_addon_dir/src"
 
-  ngx_module_type=HTTP
-  ngx_module_name=$ngx_http_addon_name
-  ngx_module_deps="$SSL_FINGERPRINT_DEPS"
-  ngx_module_srcs="$HTTP_SSL_FINGERPRINT_SRCS $COMMON_SSL_FINGERPRINT_SRCS"
+    if [ "$ngx_ssl_fingerprint_http_enabled" = YES ]; then
+        ngx_module_type=HTTP
+        ngx_module_name=$ngx_ssl_fingerprint_http_module
+        ngx_module_deps="$ngx_ssl_fingerprint_deps"
+        ngx_module_srcs="$ngx_ssl_fingerprint_http_srcs \
+    $ngx_ssl_fingerprint_common_srcs"
 
-  . auto/module
+        . auto/module
+    fi
 
-  if [ $STREAM_SSL = YES ]; then
-    ngx_module_type=STREAM
-    ngx_module_name=$ngx_stream_addon_name
-    ngx_module_deps="$SSL_FINGERPRINT_DEPS"
-    ngx_module_srcs="$STREAM_SSL_FINGERPRINT_SRCS $COMMON_SSL_FINGERPRINT_SRCS"
+    if [ "$ngx_ssl_fingerprint_stream_enabled" = YES ]; then
+        ngx_module_type=STREAM
+        ngx_module_name=$ngx_ssl_fingerprint_stream_module
+        ngx_module_deps="$ngx_ssl_fingerprint_deps"
+        ngx_module_srcs="$ngx_ssl_fingerprint_stream_srcs \
+    $ngx_ssl_fingerprint_common_srcs"
 
-    . auto/module
-  fi
+        . auto/module
+    fi
 else
-  HTTP_MODULES="$HTTP_MODULES $ngx_http_addon_name"
-  NGX_ADDON_DEPS="$NGX_ADDON_DEPS $SSL_FINGERPRINT_DEPS"
-  NGX_ADDON_SRCS="$NGX_ADDON_SRCS \
-    $COMMON_SSL_FINGERPRINT_SRCS \
-    $HTTP_SSL_FINGERPRINT_SRCS \
-    $stream_module"
+    if [ "$ngx_ssl_fingerprint_http_enabled" = YES ]; then
+        HTTP_MODULES="$HTTP_MODULES $ngx_ssl_fingerprint_http_module"
+    fi
 
-  if [ $STREAM_SSL = YES ]; then
-    STREAM_MODULES="$STREAM_MODULES $ngx_stream_addon_name"
-    NGX_ADDON_SRCS="$NGX_ADDON_SRCS \
-      $STREAM_SSL_FINGERPRINT_SRCS"
-  fi
+    if [ "$ngx_ssl_fingerprint_stream_enabled" = YES ]; then
+        STREAM_MODULES="$STREAM_MODULES $ngx_ssl_fingerprint_stream_module"
+    fi
+
+    if [ "$ngx_ssl_fingerprint_http_enabled" = YES ] \
+        || [ "$ngx_ssl_fingerprint_stream_enabled" = YES ]
+    then
+        NGX_ADDON_DEPS="$NGX_ADDON_DEPS $ngx_ssl_fingerprint_deps"
+        NGX_ADDON_SRCS="$NGX_ADDON_SRCS \
+    $ngx_ssl_fingerprint_common_srcs"
+    fi
+
+    if [ "$ngx_ssl_fingerprint_http_enabled" = YES ]; then
+        NGX_ADDON_SRCS="$NGX_ADDON_SRCS \
+    $ngx_ssl_fingerprint_http_srcs"
+    fi
+
+    if [ "$ngx_ssl_fingerprint_stream_enabled" = YES ]; then
+        NGX_ADDON_SRCS="$NGX_ADDON_SRCS \
+    $ngx_ssl_fingerprint_stream_srcs"
+    fi
 fi
